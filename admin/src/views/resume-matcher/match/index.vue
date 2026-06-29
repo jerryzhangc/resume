@@ -64,7 +64,7 @@
             v-for="r in rewriteRounds"
             :key="`round-${r.round}`"
             class="round-chip"
-            :class="{ reached: r.score >= TARGET_SCORE }"
+            :class="{ reached: r.score >= currentTarget }"
           >
             第{{ r.round }}轮 {{ r.score }}分
           </span>
@@ -87,11 +87,11 @@
               </ElTag>
             </div>
             <!-- 达标状态：诚实展示是否冲到目标分 -->
-            <div class="reach-hint" :class="{ reached: dimensional.total >= TARGET_SCORE }">
+            <div class="reach-hint" :class="{ reached: dimensional.total >= currentTarget }">
               {{
-                dimensional.total >= TARGET_SCORE
-                  ? `已达 ${TARGET_SCORE} 分目标`
-                  : `未达 ${TARGET_SCORE} 分，已诚实呈现`
+                dimensional.total >= currentTarget
+                  ? `已达 ${currentTarget} 分目标`
+                  : `未达 ${currentTarget} 分，已诚实呈现`
               }}
             </div>
           </div>
@@ -225,6 +225,7 @@
   import {
     iterativeRewrite,
     TARGET_SCORE,
+    TARGET_SCORE_DEEP,
     MAX_ROUNDS,
     MAX_ROUNDS_DEEP,
     type RewriteRound
@@ -237,6 +238,11 @@
   const store = useResumeMatcherStore()
   const { isConfigured, jdAnalysis, matchResult, aiReview, rewriteMode } = storeToRefs(store)
 
+  // 当前模式的目标综合分：deep 冲 98，faithful 冲 90（用于达标判定与文案展示）
+  const currentTarget = computed<number>(() =>
+    rewriteMode.value === 'deep' ? TARGET_SCORE_DEEP : TARGET_SCORE
+  )
+
   // 基础简历来源文案：默认模版显示姓名，上传则提示来源
   const baseSourceLabel = computed<string>(() => {
     const name = store.baseResume.baseInfo.name || '当前'
@@ -248,7 +254,7 @@
     if (rewriteMode.value === 'deep') {
       return (
         `深度匹配：除个人信息、工作公司与时间、真实数字保持不变外，` +
-        `岗位名、项目名、职责、技能、教育背景、自我评价等均会被作为参考素材深度改写，尽力贴合岗位、冲刺 ${TARGET_SCORE} 分以上（最多 ${MAX_ROUNDS_DEEP} 轮）。基于真实经历重塑，不会凭空编造数字或捏造经历。`
+        `岗位名、项目名、职责、技能、教育背景、自我评价等均会被作为参考素材深度改写，尽力贴合岗位、冲刺 ${TARGET_SCORE_DEEP} 分以上（最多 ${MAX_ROUNDS_DEEP} 轮）。基于真实经历重塑，不会凭空编造数字或捏造经历。`
       )
     }
     return (

@@ -404,7 +404,7 @@ function buildRewriteSystemPrompt(mode: RewriteMode = 'faithful'): string {
   if (mode === 'deep') {
     return [
       '你是一位顶尖简历重塑专家。目标：以候选人的真实经历为素材，面向目标岗位彻底重写简历，',
-      '最大化贴合岗位需求，匹配度冲刺 90 分以上。你拥有很大的改写自由度。',
+      '最大化贴合岗位需求，匹配度冲刺 98 分以上。你拥有很大的改写自由度。',
       '【唯一锁定层（绝对禁止修改）】',
       '1.个人信息：姓名、电话、邮箱（原样保留）；',
       '2.每段工作经历的「公司名称」与「任职时间」（这是身份与履历锚点，原样保留，且工作经历段数、',
@@ -422,10 +422,13 @@ function buildRewriteSystemPrompt(mode: RewriteMode = 'faithful'): string {
       '2.【原词覆盖（冲高分关键）】对「关键词」「硬技能要求」清单中的每一项，只要候选人真实经历',
       '存在相关基础，就在对应描述中用 JD 原词原样写出（如 JD 写「微服务架构」就用「微服务架构」），',
       '让岗位术语与简历精确对齐；技能清单里候选人确有基础的，明确写入技能或职责描述；',
-      '3.诚实底线（不可突破）：必须基于候选人真实做过的事重写，不得虚构整段不存在的经历、',
+      '3.【职责原话覆盖（冲 98 分关键）】对「职责要求」清单中的每一条，只要候选人真实经历能够呼应，',
+      '就用该条职责的表述方式与术语框架重新组织对应的 bullets，使简历语言与 JD 职责精确对齐；',
+      '候选人确实没做过的职责不要编造，但凡确有相关经历的，务必把 JD 职责里的关键动词与名词体现到位；',
+      '4.诚实底线（不可突破）：必须基于候选人真实做过的事重写，不得虚构整段不存在的经历、',
       '不得编造未参与的项目、不得新增或抬高任何数字，候选人完全不具备的技能不得写入；',
-      '4.关键词与技能术语尽量全面覆盖，但融入到确有相关基础的描述中，不堆砌、不失真；',
-      '5.保持专业简历的书面语风格与可信度，篇幅合理。',
+      '5.关键词、硬技能与职责术语尽量全面覆盖，但融入到确有相关基础的描述中，不堆砌、不失真；',
+      '6.保持专业简历的书面语风格与可信度，篇幅合理。',
       '【返回格式】返回与输入字段一致的合法 JSON（顶层含 summary、workExperiences、',
       'projectExperiences、education、skills）。工作经历必须返回与输入相同的段数，每段保留原 company 与 period；',
       'bullets/contents/skills/projectExperiences 的条目数可自由调整。',
@@ -518,6 +521,8 @@ export interface RewriteFeedback {
   missingKeywords: string[]
   /** 仍未体现的硬技能（硬技能维度占评分 30%，是冲高分的关键项） */
   missingSkills: string[]
+  /** 命中率偏低的职责条目（职责维度占评分 20%，是提升匹配度的关键项） */
+  missingResponsibilities: string[]
   /** 得分偏低的维度名称（如「硬技能匹配」「职责契合」） */
   weakDimensions: string[]
   /** 用户从 AI 点评中采纳的改进建议（按此定向优化，可选） */
@@ -607,12 +612,15 @@ export async function rewriteResume(
     if (feedback.lastScore > 0) {
       baseContent.push(
         '',
-        `【上一轮评分】综合 ${feedback.lastScore} 分，未达 90 分目标，请在不编造的前提下进一步优化。`,
+        `【上一轮评分】综合 ${feedback.lastScore} 分，尚未达到目标分，请在不编造的前提下进一步优化以尽量提高综合匹配度。`,
         feedback.missingKeywords.length
           ? `仍未体现的关键词：${feedback.missingKeywords.join('、')}。若候选人履历确有相关经历，请在对应描述中自然体现；若履历本身未涉及，请勿强行编造。`
           : '关键词已基本覆盖，请优化职责与技能描述的贴合度。',
         feedback.missingSkills.length
           ? `仍未体现的硬技能：${feedback.missingSkills.join('、')}。候选人确有相关基础的，请用原词写入个人技能或职责描述；完全不具备的不要编造。`
+          : '',
+        feedback.missingResponsibilities.length
+          ? `与简历呼应不足的职责要求：\n${feedback.missingResponsibilities.map((r, i) => `${i + 1}. ${r}`).join('\n')}\n候选人确有相关经历的，请用上述职责的表述方式与关键动词/名词重新组织对应描述，使其与 JD 精确对齐；确实没做过的不要编造。`
           : '',
         feedback.weakDimensions.length
           ? `偏弱维度：${feedback.weakDimensions.join('、')}，请针对性优化相关描述的措辞与岗位呼应。`

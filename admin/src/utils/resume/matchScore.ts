@@ -116,27 +116,61 @@ const DIMENSION_WEIGHTS = {
 /** 内容充实度的基准字数：达到即满分。依据张晨基础简历约 900 字，取约 1.3 倍作为改写后目标字数 */
 const RICHNESS_BASELINE = 1200
 
-/**
- * 计算职责契合度：将每条职责按非词字符切分为词元，统计词元命中率
- *
- * 职责描述通常是长句，整句包含匹配几乎必为 0，故按词元粒度评估覆盖程度。
- * @param flatText 已小写的简历全文
- * @param responsibilities JD 职责要点
- * @returns 契合度百分比；无有效词元（JD 无职责）时返回 -1 表示"无数据"，由调用方剔除出加权
- */
-function calcResponsibilityScore(flatText: string, responsibilities: string[]): number {
-  const tokens = responsibilities
-    .join(' ')
+/** 职责契合度结果 */
+export interface ResponsibilityCoverageResult {
+  /** 整体职责契合度 0-100；JD 无有效职责时返回 -1（无数据，由调用方剔除出加权） */
+  score: number
+  /** 命中率偏低的「整条」职责原文（供迭代反馈定向优化，回传完整句比碎片词元更有指导性） */
+  weakResponsibilities: string[]
+}
+
+/** 将一段职责文本切分为去重词元（过滤过短噪声词元） */
+function tokenizeResponsibility(text: string): string[] {
+  const tokens = text
     .toLowerCase()
     // 按非中文、非字母数字切分，过滤过短词元（噪声）
     .split(/[^一-鿿 a-z0-9]+/)
     .map((t) => t.trim())
     .filter((t) => t.length >= 2)
+  return Array.from(new Set(tokens))
+}
 
-  if (tokens.length === 0) return -1
-  const uniqueTokens = Array.from(new Set(tokens))
-  const hit = uniqueTokens.filter((t) => flatText.includes(t)).length
-  return Math.round((hit / uniqueTokens.length) * 100)
+/**
+ * 计算职责契合度与薄弱职责明细
+ *
+ * 职责描述通常是长句，整句包含匹配几乎必为 0，故按词元粒度评估覆盖程度。
+ * 整体 score 口径与原 calcResponsibilityScore 完全一致（全部职责词元合并去重后的命中率），
+ * 额外逐条职责计算命中率，低于阈值的整条原文进薄弱清单，供迭代改写定向反馈。
+ * @param rewritten 改写后简历
+ * @param responsibilities JD 职责要点
+ * @param weakThreshold 单条职责命中率低于此值即视为薄弱（默认 70）
+ * @returns 整体契合度 + 薄弱职责原文清单；JD 无有效职责时 score 返回 -1
+ */
+export function calcResponsibilityCoverage(
+  rewritten: ResumeData,
+  responsibilities: string[],
+  weakThreshold = 70
+): ResponsibilityCoverageResult {
+  const flatText = flattenResume(rewritten).toLowerCase()
+  const valid = (responsibilities || []).map((r) => r.trim()).filter(Boolean)
+
+  // 整体得分：全部职责词元合并去重后的命中率（与历史口径一致，保证评分不漂移）
+  const allTokens = Array.from(new Set(valid.flatMap((r) => tokenizeResponsibility(r))))
+  if (allTokens.length === 0) {
+    return { score: -1, weakResponsibilities: [] }
+  }
+  const overallHit = allTokens.filter((t) => flatText.includes(t)).length
+  const score = Math.round((overallHit / allTokens.length) * 100)
+
+  // 逐条职责命中率：低于阈值的整条原文进薄弱清单（无有效词元的条目跳过，避免噪声）
+  const weakResponsibilities = valid.filter((resp) => {
+    const tokens = tokenizeResponsibility(resp)
+    if (tokens.length === 0) return false
+    const hit = tokens.filter((t) => flatText.includes(t)).length
+    return hit / tokens.length < weakThreshold / 100
+  })
+
+  return { score, weakResponsibilities }
 }
 
 /** 根据总分映射评分等级 */
@@ -164,13 +198,16 @@ export function calcDimensionalScore(
   jdAnalysis: JdAnalysis
 ): DimensionalScore {
   const flatText = flattenResume(rewritten)
-  const flatLower = flatText.toLowerCase()
 
   // 维度分值
   const keywordScore = calcMatchScore(rewritten, jdAnalysis.keywords).score
   // 硬技能复用 calcSkillCoverage，确保评分与迭代反馈的缺失技能判断同源
   const skillScore = calcSkillCoverage(rewritten, jdAnalysis.requiredSkills).score
-  const responsibilityScore = calcResponsibilityScore(flatLower, jdAnalysis.responsibilities)
+  // 职责复用 calcResponsibilityCoverage，确保评分与迭代反馈的薄弱职责判断同源
+  const responsibilityScore = calcResponsibilityCoverage(
+    rewritten,
+    jdAnalysis.responsibilities
+  ).score
   // 充实度按非空白字符计，封顶 100
   const charCount = flatText.replace(/\s/g, '').length
   const richnessScore = Math.min(100, Math.round((charCount / RICHNESS_BASELINE) * 100))

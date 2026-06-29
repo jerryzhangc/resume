@@ -15,19 +15,38 @@ import type {
 import { rewriteResume } from '@/api/resumeMatcher'
 import type { RewriteFeedback } from '@/api/resumeMatcher'
 import { applyLockGuard, detectFabricatedNumbers } from '@/utils/resume/lockGuard'
-import { calcMatchScore, calcDimensionalScore, calcSkillCoverage } from '@/utils/resume/matchScore'
+import {
+  calcMatchScore,
+  calcDimensionalScore,
+  calcSkillCoverage,
+  calcResponsibilityCoverage
+} from '@/utils/resume/matchScore'
 
-/** 目标综合评分 */
+/** faithful 模式目标综合评分 */
 export const TARGET_SCORE = 90
+
+/**
+ * deep 模式目标综合评分：深度匹配以极致贴合岗位为目标，冲刺 98 分。
+ * 达不到时如实展示当前分（诚实优先），不虚标。
+ */
+export const TARGET_SCORE_DEEP = 98
 
 /** 最大改写轮次（含首轮），防止无限循环与 token 失控 */
 export const MAX_ROUNDS = 4
 
 /**
- * 深度模式最大改写轮次：深度模式以冲刺 90 分为目标，允许更多轮迭代收敛，
- * 用户主动选择该模式即接受更高的 token 成本。
+ * 深度模式最大改写轮次：deep 目标提至 98 分，允许更多轮迭代收敛，
+ * 用户主动选择该模式即接受更高的 token 成本。配合"连续无提升早停"防空转。
  */
-export const MAX_ROUNDS_DEEP = 6
+export const MAX_ROUNDS_DEEP = 8
+
+/** 连续多少轮综合分无提升即提前停止（防高分难达时 token 空转） */
+const STALE_ROUNDS_LIMIT = 2
+
+/** 按模式取目标综合分 */
+function targetScoreOf(mode: RewriteMode): number {
+  return mode === 'deep' ? TARGET_SCORE_DEEP : TARGET_SCORE
+}
 
 /** 单轮改写结果 */
 export interface RewriteRound {
@@ -49,6 +68,8 @@ export interface IterativeRewriteResult {
   missKeywords: string[]
   /** 最佳轮次仍未体现的硬技能（用于反馈定向优化） */
   missSkills: string[]
+  /** 最佳轮次命中率偏低的职责条目（用于反馈定向优化，职责维度占 20%） */
+  missResponsibilities: string[]
   /** 最佳轮次疑似新增（编造）的数字列表，供调用方软警示用户核实；为空表示未发现 */
   fabricatedNumbers: string[]
   /** 最佳综合得分 */
@@ -59,10 +80,16 @@ export interface IterativeRewriteResult {
   rounds: RewriteRound[]
 }
 
-/** 从多维评分中挑出低于阈值的维度名称，作为再改写反馈 */
-function pickWeakDimensions(dimensional: DimensionalScore, threshold = 80): string[] {
+/**
+ * 从多维评分中挑出低于阈值的维度名称，作为再改写反馈。
+ * 阈值取 95：冲 98 分目标时，85~94 分的维度也属"待优化"，需持续反馈给模型。
+ */
+function pickWeakDimensions(dimensional: DimensionalScore, threshold = 95): string[] {
   return dimensional.dimensions.filter((d) => d.score < threshold).map((d) => d.label)
 }
+
+/** 薄弱职责回传上限，防 prompt 膨胀 */
+const MAX_FEEDBACK_RESPONSIBILITIES = 5
 
 /**
  * 迭代改写主流程
@@ -87,6 +114,10 @@ export async function iterativeRewrite(
   let best: IterativeRewriteResult | null = null
   // 深度模式允许更多轮次以收敛到目标分
   const maxRounds = mode === 'deep' ? MAX_ROUNDS_DEEP : MAX_ROUNDS
+  // 目标综合分按模式：deep 冲 98，faithful 冲 90
+  const targetScore = targetScoreOf(mode)
+  // 连续无提升计数：达上限即早停（防高分难达时 token 空转）
+  let staleRounds = 0
   // 采纳建议存在时，首轮即注入 feedback，使第一轮改写就按建议定向优化
   const hasAdopted = !!adoptedSuggestions?.length
   let feedback: RewriteFeedback | undefined = hasAdopted
@@ -94,6 +125,7 @@ export async function iterativeRewrite(
         lastScore: 0,
         missingKeywords: [],
         missingSkills: [],
+        missingResponsibilities: [],
         weakDimensions: [],
         adoptedSuggestions
       }
@@ -108,9 +140,13 @@ export async function iterativeRewrite(
       const guarded = applyLockGuard(base, raw, mode)
       // 数字白名单检测：deep 模式结构放开后不逐字段守数字，这里全局检测疑似新增数字供软警示
       const fabricatedNumbers = detectFabricatedNumbers(base, guarded)
-      // 3. 关键词覆盖 + 硬技能覆盖 + 多维评分（以守卫后为准，即真实分）
+      // 3. 关键词覆盖 + 硬技能覆盖 + 职责覆盖 + 多维评分（以守卫后为准，即真实分）
       const { hitKeywords, missKeywords } = calcMatchScore(guarded, jdAnalysis.keywords)
       const { missKeywords: missSkills } = calcSkillCoverage(guarded, jdAnalysis.requiredSkills)
+      const { weakResponsibilities: missResponsibilities } = calcResponsibilityCoverage(
+        guarded,
+        jdAnalysis.responsibilities
+      )
       const dimensional = calcDimensionalScore(guarded, jdAnalysis)
       evaluated = {
         rewritten: guarded,
@@ -118,6 +154,7 @@ export async function iterativeRewrite(
         hitKeywords,
         missKeywords,
         missSkills,
+        missResponsibilities,
         fabricatedNumbers
       }
     } catch (error) {
@@ -145,13 +182,19 @@ export async function iterativeRewrite(
       best = {
         ...evaluated,
         bestScore: score,
-        reached: score >= TARGET_SCORE,
+        reached: score >= targetScore,
         rounds: [...rounds]
       }
+      staleRounds = 0
+    } else {
+      // 本轮未刷新最高分，累计无提升轮次
+      staleRounds++
     }
 
     // 达标即停
-    if (score >= TARGET_SCORE) break
+    if (score >= targetScore) break
+    // 连续多轮无提升即早停，避免冲高分难达时持续空转浪费 token
+    if (staleRounds >= STALE_ROUNDS_LIMIT) break
 
     // 组装下一轮反馈：基于当前最高分轮次（best），避免被回退轮带偏方向；
     // 采纳的建议贯穿全程，每轮都持续按其定向优化
@@ -159,6 +202,7 @@ export async function iterativeRewrite(
       lastScore: best.bestScore,
       missingKeywords: best.missKeywords,
       missingSkills: best.missSkills,
+      missingResponsibilities: best.missResponsibilities.slice(0, MAX_FEEDBACK_RESPONSIBILITIES),
       weakDimensions: pickWeakDimensions(best.dimensional),
       adoptedSuggestions
     }
@@ -168,8 +212,8 @@ export async function iterativeRewrite(
   if (!best) {
     throw new Error('改写结果结构不完整，请重试')
   }
-  // 回填完整 rounds（含所有轮次），达标状态以最佳分为准
+  // 回填完整 rounds（含所有轮次），达标状态以最佳分为准（目标分按模式）
   best.rounds = [...rounds]
-  best.reached = best.bestScore >= TARGET_SCORE
+  best.reached = best.bestScore >= targetScore
   return best
 }
